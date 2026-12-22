@@ -49,20 +49,67 @@ with col2:
 
 
 # -----------------------------------
-# DATA FUNCTIONS (cached for 6 hours)
+# DATA FUNCTIONS
+# Errors are never cached, so failed requests are retried
 # -----------------------------------
 @st.cache_data(ttl=21600, show_spinner=False)
-def get_stock_data():
-    stock = yf.Ticker("ITC.NS")
-    history = stock.history(period="1y", auto_adjust=True)
+def get_history(symbol):
+    history = yf.Ticker(symbol).history(period="1y", auto_adjust=True)
     if history.empty:
         raise ValueError("No price history returned. Try again later.")
-    return {"info": stock.info, "history": history}
+    return history
 
 
 @st.cache_data(ttl=21600, show_spinner=False)
-def get_peer_info(symbol):
-    return yf.Ticker(symbol).info
+def get_full_info(symbol):
+    info = yf.Ticker(symbol).info
+    if not info.get("marketCap"):
+        raise ValueError("Company details missing")
+    return info
+
+
+@st.cache_data(ttl=21600, show_spinner=False)
+def get_backup_market_cap(symbol):
+    value = yf.Ticker(symbol).fast_info["marketCap"]
+    if not value:
+        raise ValueError("Market cap missing")
+    return value
+
+
+def load_company(symbol):
+    history = get_history(symbol)
+    try:
+        info = get_full_info(symbol)
+    except Exception:
+        info = {}
+
+    close = float(history["Close"].dropna().iloc[-1])
+    price = info.get("currentPrice") or close
+
+    market_cap = info.get("marketCap")
+    if not market_cap:
+        try:
+            market_cap = get_backup_market_cap(symbol)
+        except Exception:
+            market_cap = None
+
+    dividend = info.get("dividendYield")
+    if dividend is None and "Dividends" in history:
+        # Backup: dividends paid in the last year divided by price
+        dividend = float(history["Dividends"].sum()) / price * 100
+
+    return {
+        "info": info,
+        "history": history.copy(),
+        "price": price,
+        "market_cap_cr": market_cap / 10000000 if market_cap else None,
+        "pe": info.get("trailingPE"),
+        "dividend": dividend,
+    }
+
+
+def show(value, pattern):
+    return "N/A" if value is None else pattern.format(value)
 
 
 # -----------------------------------
@@ -70,18 +117,20 @@ def get_peer_info(symbol):
 # -----------------------------------
 try:
     with st.spinner("Loading ITC market data..."):
-        data = get_stock_data()
+        itc = load_company("ITC.NS")
 except Exception as e:
     st.error(f"Unable to load market data: {e}")
     st.stop()
 
-info = data["info"]
-hist = data["history"]
+info = itc["info"]
+hist = itc["history"]
+current_price = itc["price"]
+market_cap_cr = itc["market_cap_cr"]
+pe_ratio = itc["pe"]
+dividend_yield = itc["dividend"]
 
-current_price = info.get("currentPrice", info.get("regularMarketPrice", 0))
-market_cap_cr = info.get("marketCap", 0) / 10000000
-pe_ratio = info.get("trailingPE", 0)
-dividend_yield = info.get("dividendYield", 0)
+if not info:
+    st.warning("Yahoo Finance did not send full company details. Some values show N/A.")
 
 # Moving average and latest values
 hist["30DMA"] = hist["Close"].rolling(30).mean()
@@ -98,8 +147,9 @@ if dividend_yield:
     dividend_score = 20 if dividend_yield > 4 else 15 if dividend_yield > 2 else 5
 
 trend_score = 20 if latest_price > latest_dma else 10
-cap_score = 20 if market_cap_cr > 100000 else 10
+cap_score = 20 if (market_cap_cr or 0) > 100000 else 10
 score = pe_score + dividend_score + trend_score + cap_score
+score_ready = None not in (pe_ratio, dividend_yield, market_cap_cr)
 
 # -----------------------------------
 # SIDEBAR
@@ -166,9 +216,9 @@ elif page == "🏢 Company Analysis":
 
     col1, col2, col3, col4 = st.columns(4)
     col1.metric("Current Price", f"₹{current_price:.2f}")
-    col2.metric("Market Cap", f"₹{market_cap_cr:,.0f} Cr")
-    col3.metric("PE Ratio", round(pe_ratio, 2))
-    col4.metric("Dividend Yield", f"{dividend_yield:.2f}%")
+    col2.metric("Market Cap", show(market_cap_cr, "₹{:,.0f} Cr"))
+    col3.metric("PE Ratio", show(pe_ratio, "{:.2f}"))
+    col4.metric("Dividend Yield", show(dividend_yield, "{:.2f}%"))
 
     st.markdown("---")
     st.subheader("Company Profile")
@@ -181,8 +231,8 @@ elif page == "🏢 Company Analysis":
         st.write(f"**Country:** {info.get('country', 'N/A')}")
 
     with col2:
-        st.write(f"**52 Week High:** ₹{info.get('fiftyTwoWeekHigh', 'N/A')}")
-        st.write(f"**52 Week Low:** ₹{info.get('fiftyTwoWeekLow', 'N/A')}")
+        st.write(f"**52 Week High:** ₹{round(float(hist['High'].max()), 2)}")
+        st.write(f"**52 Week Low:** ₹{round(float(hist['Low'].min()), 2)}")
         st.write(f"**Website:** {info.get('website', 'N/A')}")
 
     st.markdown("---")
@@ -248,7 +298,7 @@ elif page == "💰 Financial Analysis":
     col3.metric("Debt / Equity", info.get("debtToEquity", "N/A"))
 
     st.markdown("---")
-    st.metric("Financial Health Score", f"{score}/80")
+    st.metric("Financial Health Score", f"{score}/80" if score_ready else "N/A")
 
     st.subheader("📌 Financial Interpretation")
 
@@ -263,10 +313,14 @@ elif page == "🎯 Recommendation":
 
     col1, col2, col3 = st.columns(3)
     col1.metric("Current Price", f"₹{current_price:.2f}")
-    col2.metric("PE Ratio", f"{pe_ratio:.2f}")
-    col3.metric("Dividend Yield", f"{dividend_yield:.2f}%")
+    col2.metric("PE Ratio", show(pe_ratio, "{:.2f}"))
+    col3.metric("Dividend Yield", show(dividend_yield, "{:.2f}%"))
 
     st.divider()
+
+    if not score_ready:
+        st.info("Recommendation unavailable because some data is missing. Try again later.")
+        st.stop()
 
     if score >= 60:
         st.success(f"""
@@ -318,24 +372,26 @@ elif page == "⚔️ Peer Comparison":
     peer = st.selectbox("Select Competitor", list(peers.keys()))
 
     try:
-        peer_info = get_peer_info(peers[peer])
+        other = load_company(peers[peer])
     except Exception as e:
         st.error(f"Unable to load {peer} data: {e}")
         st.stop()
 
-    peer_price = peer_info.get("currentPrice", peer_info.get("regularMarketPrice", 0))
-    peer_pe = peer_info.get("trailingPE", 0)
-    peer_dividend = peer_info.get("dividendYield", 0)
-    peer_market_cap = peer_info.get("marketCap", 0) / 10000000
+    peer_price = other["price"]
+    peer_pe = other["pe"]
+    peer_dividend = other["dividend"]
+    peer_market_cap = other["market_cap_cr"]
 
     st.subheader("📋 Fundamental Comparison")
 
+    def column(price, pe, dividend, cap):
+        return [show(price, "{:.2f}"), show(pe, "{:.2f}"),
+                show(dividend, "{:.2f}"), show(cap, "{:,.0f}")]
+
     compare_df = pd.DataFrame({
         "Metric": ["Current Price", "PE Ratio", "Dividend Yield (%)", "Market Cap (Cr)"],
-        "ITC": [round(current_price, 2), round(pe_ratio, 2),
-                round(dividend_yield, 2), round(market_cap_cr, 0)],
-        peer: [round(peer_price, 2), round(peer_pe, 2),
-               round(peer_dividend, 2), round(peer_market_cap, 0)]
+        "ITC": column(current_price, pe_ratio, dividend_yield, market_cap_cr),
+        peer: column(peer_price, peer_pe, peer_dividend, peer_market_cap)
     })
     st.dataframe(compare_df, use_container_width=True, hide_index=True)
 
